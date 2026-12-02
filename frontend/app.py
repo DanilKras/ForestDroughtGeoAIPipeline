@@ -304,9 +304,9 @@ with top_col2:
         st.warning(
             f"Point is outside focal BBOX [{BBOX_CONFIG['min_lon']}, {BBOX_CONFIG['min_lat']}, {BBOX_CONFIG['max_lon']}, {BBOX_CONFIG['max_lat']}]. Switch to 'Cloud Streaming' for global inference."
         )
-        st.button("Run Spatial Inference", disabled=True, use_container_width=True)
+        st.button("Run Spatial Inference", disabled=True, width="stretch")
     else:
-        if st.button("Run Spatial Inference", type="primary", use_container_width=True):
+        if st.button("Run Spatial Inference", type="primary", width="stretch"):
             target_endpoint = PREDICT_URL_LOCAL if is_local_mode else PREDICT_URL_CLOUD
             call_timeout = 15 if is_local_mode else 300
             loading_msg = (
@@ -435,7 +435,7 @@ with top_col1:
     map_data = st_folium(
         m,
         height=430,
-        use_container_width=True,
+        width="stretch",
         returned_objects=["last_clicked", "center", "zoom"],
         key="global_forest_map",
     )
@@ -477,7 +477,7 @@ if st.session_state.inference_results:
         else:
             st.plotly_chart(
                 plot_risk_gauge(prob),
-                use_container_width=True,
+                width="stretch",
                 config={"displayModeBar": False},
             )
             if prob >= 0.66:
@@ -502,7 +502,7 @@ if st.session_state.inference_results:
         if shap_chart:
             st.plotly_chart(
                 shap_chart,
-                use_container_width=True,
+                width="stretch",
                 config={"displayModeBar": False},
             )
         else:
@@ -548,7 +548,7 @@ if st.session_state.prediction_history:
                 "bio1_temp_c",
             ]
         ],
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
     )
 
@@ -561,9 +561,129 @@ if st.session_state.prediction_history:
             file_name=f"forest_inspections_{datetime.now().strftime('%Y%m%d_%H%M')}.gpkg",
             mime="application/geopackage+sqlite3",
             type="primary",
-            use_container_width=True,
+            width="stretch",
         )
     with d_col2:
         if st.button("Clear Points"):
             st.session_state.prediction_history = []
             st.rerun()
+
+SCREENING_QUADRANTS_PATH = Path(
+    config.get("micro", {})
+    .get("paths", {})
+    .get("stand_screening_quadrants_json", "data/03_results/stand_screening_quadrants.json")
+)
+
+
+@st.cache_data(show_spinner=False)
+def load_stand_screening_quadrants(json_path: Path) -> dict[str, Any] | None:
+    if not json_path.exists():
+        return None
+    try:
+        return json.loads(json_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def plot_structure_function_quadrants(
+    payload: dict[str, Any],
+    function_metric: str = "delta_ndmi",
+) -> go.Figure | None:
+    compartments = payload.get("compartments") or []
+    if not compartments:
+        return None
+
+    df_q = pd.DataFrame(compartments)
+    if "structure_z" not in df_q.columns or function_metric not in df_q.columns:
+        return None
+    df_q = df_q.dropna(subset=["structure_z", function_metric]).copy()
+    if df_q.empty:
+        return None
+
+    color_map = {
+        "Q1_Structurally_Buffered_Resilient": "#10b981",
+        "Q2_Acute_Canopy_Moisture_Loss": "#f59e0b",
+        "Q3_Chronic_Structural_Deficit": "#3b82f6",
+        "Q4_Compound_Structural_Spectral_Dieback": "#ef4444",
+    }
+
+    y_label = (
+        "Functional Canopy Moisture Change (ΔNDMI)"
+        if function_metric == "delta_ndmi"
+        else "Functional Canopy Moisture Stress Shift (ΔMSI)"
+    )
+
+    fig = px.scatter(
+        df_q,
+        x="structure_z",
+        y=function_metric,
+        color="screening_quadrant",
+        color_discrete_map=color_map,
+        hover_data=["stand_id", "FFJ_KOD", "KOR", "hierarchical_risk_index"],
+        labels={
+            "structure_z": "Structural Allometry / LiDAR CHM Z-Score",
+            function_metric: y_label,
+            "screening_quadrant": "Screening Quadrant",
+        },
+        opacity=0.82,
+    )
+
+    s_thr = float(payload.get("structure_threshold") or 0.0)
+    f_thr = (
+        float(payload.get("function_threshold") or 0.0)
+        if function_metric == "delta_ndmi"
+        else float(df_q[function_metric].median())
+    )
+    fig.add_vline(x=s_thr, line_dash="dash", line_color="#94a3b8", line_width=1.5)
+    fig.add_hline(y=f_thr, line_dash="dash", line_color="#94a3b8", line_width=1.5)
+
+    fig.update_layout(
+        height=390,
+        margin=dict(l=10, r=10, t=20, b=10),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        font=dict(color="#f8fafc"),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0.0),
+    )
+    fig.update_xaxes(showgrid=True, gridcolor="rgba(148, 163, 184, 0.15)", zerolinecolor="#64748b")
+    fig.update_yaxes(showgrid=True, gridcolor="rgba(148, 163, 184, 0.15)", zerolinecolor="#64748b")
+    return fig
+
+
+quadrant_payload = load_stand_screening_quadrants(SCREENING_QUADRANTS_PATH)
+if quadrant_payload:
+    st.markdown("---")
+    st.subheader("2D Structure × Function Forest Stand Screening Matrix (Réde Compartments)")
+    st.caption(
+        "Crosses LiDAR structural crown allometry Z-scores against Sentinel-2 functional moisture trajectories (ΔNDMI / ΔMSI) per forest compartment (EGO_KOD_TAG_RESZLETKOD)."
+    )
+    q_summary = quadrant_payload.get("quadrant_summary", {})
+    q_cols = st.columns(4)
+    q_labels = [
+        ("Q1_Structurally_Buffered_Resilient", "Q1: Buffered & Resilient"),
+        ("Q2_Acute_Canopy_Moisture_Loss", "Q2: Acute Moisture Loss"),
+        ("Q3_Chronic_Structural_Deficit", "Q3: Chronic Structural Deficit"),
+        ("Q4_Compound_Structural_Spectral_Dieback", "Q4: Compound Dieback"),
+    ]
+    for idx_q, (q_key, q_title) in enumerate(q_labels):
+        q_info = q_summary.get(q_key, {})
+        with q_cols[idx_q]:
+            st.metric(
+                q_title,
+                f"{q_info.get('n_stands', 0)} stands",
+                f"{q_info.get('share_pct', 0.0):.1f}%",
+            )
+
+    func_axis_choice = st.radio(
+        "Functional Spectral Trajectory Axis:",
+        options=["delta_ndmi", "delta_msi"],
+        format_func=lambda x: (
+            "ΔNDMI (Drought 2022 - Baseline 2023)"
+            if x == "delta_ndmi"
+            else "ΔMSI (Moisture Stress Index = B11/B08 Shift)"
+        ),
+        horizontal=True,
+    )
+    quad_fig = plot_structure_function_quadrants(quadrant_payload, function_metric=func_axis_choice)
+    if quad_fig:
+        st.plotly_chart(quad_fig, width="stretch", config={"displayModeBar": False})

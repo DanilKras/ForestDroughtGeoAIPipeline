@@ -81,14 +81,38 @@ def open_terraclimate_zarr(catalog: pystac_client.Client) -> xr.Dataset:
 def terrain_metrics_from_3x3(
     win_data: np.ndarray,
     cell_size_m: float = 30.0,
+    lat_deg: float | None = None,
+    res_deg: tuple[float, float] | None = None,
 ) -> Tuple[float, float, float, float]:
+    """
+    Compute elevation, slope (deg), northness aspect, and a local-cell TWI proxy
+    from a 3x3 DEM window.
+
+    When `lat_deg` is provided for geographic (EPSG:4326) DEMs, east-west and
+    north-south grid spacings are adjusted for latitude (dx = R * cos(lat) * dlon,
+    dy = R * dlat). Note: when full hydrographic flow-accumulation routing is
+    unavailable (point/window queries), specific catchment area is approximated by
+    the local cell width, yielding a local topographic drainage proxy ln(L / tan(beta)).
+    """
     elevation = float(win_data[1, 1])
-    dy = (win_data[2, 1] - win_data[0, 1]) / (2.0 * cell_size_m)
-    dx = (win_data[1, 2] - win_data[1, 0]) / (2.0 * cell_size_m)
+    if lat_deg is not None:
+        earth_radius_m = 6371008.8
+        dlon_deg, dlat_deg = res_deg if res_deg is not None else (1.0 / 3600.0, 1.0 / 3600.0)
+        lat_rad = float(np.radians(np.clip(abs(lat_deg), 0.0, 89.9)))
+        dx_m = max(earth_radius_m * float(np.cos(lat_rad)) * float(np.radians(abs(dlon_deg))), 1e-3)
+        dy_m = max(earth_radius_m * float(np.radians(abs(dlat_deg))), 1e-3)
+        eff_cell_m = float(np.sqrt(dx_m * dy_m))
+    else:
+        dx_m = float(cell_size_m)
+        dy_m = float(cell_size_m)
+        eff_cell_m = float(cell_size_m)
+
+    dy = (float(win_data[2, 1]) - float(win_data[0, 1])) / (2.0 * dy_m)
+    dx = (float(win_data[1, 2]) - float(win_data[1, 0])) / (2.0 * dx_m)
     slope_rad = float(np.arctan(np.sqrt(dx**2 + dy**2)))
     slope_deg = float(np.degrees(slope_rad))
     aspect_rad = float(np.arctan2(-dy, dx))
     northness = float(np.cos(aspect_rad))
     slope_safe = max(slope_rad, 0.001)
-    twi = float(np.clip(np.log(cell_size_m / np.tan(slope_safe)), 0.0, 15.0))
+    twi = float(np.clip(np.log(eff_cell_m / np.tan(slope_safe)), 0.0, 15.0))
     return elevation, slope_deg, northness, twi

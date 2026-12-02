@@ -403,7 +403,10 @@ def predict_cloud(request: InferenceRequest) -> InferenceResponse:
 
                         if win_data.shape == (3, 3) and np.isfinite(win_data).all():
                             elevation, slope_deg, northness, twi = terrain_metrics_from_3x3(
-                                win_data, cell_size_m=30.0
+                                win_data,
+                                cell_size_m=30.0,
+                                lat_deg=float(lat),
+                                res_deg=(abs(float(src.res[0])), abs(float(src.res[1]))),
                             )
                         else:
                             elevation = float(next(src.sample([(lon, lat)]))[0])

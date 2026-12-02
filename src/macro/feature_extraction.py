@@ -38,7 +38,10 @@ def _process_dem_tile(
                         win_data = src.read(1, window=window).astype(np.float32)
                         if win_data.shape == (3, 3) and not np.isnan(win_data).any():
                             elevation, slope_deg, northness, twi = terrain_metrics_from_3x3(
-                                win_data, cell_size_m=30.0
+                                win_data,
+                                cell_size_m=30.0,
+                                lat_deg=float(lat),
+                                res_deg=(abs(float(src.res[0])), abs(float(src.res[1]))),
                             )
                         else:
                             elevation = float(next(src.sample([(lon, lat)]))[0])

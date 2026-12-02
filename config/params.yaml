@@ -19,6 +19,7 @@ paths:
   macro_oof_predictions: "data/02_processed/macro_oof_predictions.parquet"
   macro_model_comparison: "data/03_results/macro_baseline_comparison.json"
   macro_temporal_transfer: "data/03_results/macro_temporal_transfer.json"
+  macro_regime_shift_ablation: "data/03_results/macro_regime_shift_ablation.json"
   macro_categorical_schema: "data/02_processed/macro_categorical_schema.json"
   risk_map_tif: "data/03_results/maps/regional_vulnerability_map.tif"
   feature_stack_tif: "data/03_results/maps/regional_features_stack.tif"
@@ -81,6 +82,9 @@ model_params:
   random_state: 42
   eval_metric: "auc"
   enable_categorical: true
+  monotone_constraints:
+    bio1_mean_temp: 1
+    bio12_annual_precip: -1
 
 temporal:
   baseline_start_date: "1995-01-01"
@@ -123,6 +127,9 @@ micro:
     output_predictions_gpkg: "data/03_results/rede_stress_predictions.gpkg"
     output_plot: "data/03_results/figures/rede_species_drought_response.png"
     modality_ablations_json: "data/03_results/micro_modality_ablations.json"
+    modality_backbone_ablation_json: "data/03_results/micro_modality_backbone_ablation.json"
+    spectral_indices_comparison_json: "data/03_results/stand_spectral_indices_comparison.json"
+    stand_screening_quadrants_json: "data/03_results/stand_screening_quadrants.json"
     multiscale_stand_gpkg: "data/03_results/rede_multiscale_stand_vulnerability.gpkg"
     multiscale_summary_json: "data/03_results/multiscale_coupling_summary.json"
 
@@ -140,6 +147,10 @@ micro:
     meso_in_chans: 6
     modality_mode: "fusion"
     target_mode: "allometry_zscore"
+    micro_backbone: "custom_vit"
+    use_dcm: false
+    use_cpe: false
+    dinov2_backbone_lr: 0.00001
     batch_size: 64
     epochs: 20
     learning_rate: 0.0003

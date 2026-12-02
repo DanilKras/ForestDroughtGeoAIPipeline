@@ -25,6 +25,39 @@ def _sign_href(href: str) -> str:
         return href
 
 
+def compute_moisture_stress_index(
+    swir_b11: np.ndarray,
+    nir_b08: np.ndarray,
+    eps: float = 1e-6,
+    max_val: float = 5.0,
+) -> np.ndarray:
+    """
+    Compute Moisture Stress Index (MSI = B11 / B08) following Duero Basin (2026) Section 2.5.
+    Higher MSI values indicate higher canopy water stress (reduced leaf water content).
+    """
+    swir = np.asarray(swir_b11, dtype=np.float32)
+    nir = np.asarray(nir_b08, dtype=np.float32)
+    msi = swir / np.maximum(nir, eps)
+    return np.clip(msi, 0.0, max_val).astype(np.float32)
+
+
+def compute_nmdi(
+    nir_b08: np.ndarray,
+    swir1_b11: np.ndarray,
+    swir2_b12: np.ndarray,
+    eps: float = 1e-6,
+) -> np.ndarray:
+    """
+    Compute Normalized Multi-band Drought Index:
+    NMDI = (B08 - (B11 - B12)) / (B08 + (B11 - B12)).
+    """
+    nir = np.asarray(nir_b08, dtype=np.float32)
+    diff_swir = np.asarray(swir1_b11, dtype=np.float32) - np.asarray(swir2_b12, dtype=np.float32)
+    denom = nir + diff_swir
+    safe_denom = np.where(np.abs(denom) < eps, np.where(denom >= 0, eps, -eps), denom)
+    return np.clip((nir - diff_swir) / safe_denom, -1.0, 1.0).astype(np.float32)
+
+
 class SentinelExtractor:
     """Downloads, reprojects, and composites Sentinel-2 L2A scenes from Planetary Computer."""
 
@@ -92,9 +125,14 @@ class SentinelExtractor:
             else 0.0
         )
 
+        requested_bands = ["B04", "B05", "B08", "B11"]
+        has_b12 = "B12" in item_s2.assets
+        if has_b12:
+            requested_bands.append("B12")
+
         arrays: Dict[str, np.ndarray] = {}
         valid_mask = np.ones((height, width), dtype=bool)
-        for band in ["B04", "B05", "B08", "B11"]:
+        for band in requested_bands:
             href = _sign_href(item_s2.assets[band].href)
             with rasterio.open(href) as src:
                 dest = np.zeros((height, width), dtype=np.float32)
@@ -112,6 +150,22 @@ class SentinelExtractor:
                     dest = np.where(dest > 0.0, np.maximum(dest - baseline_04_offset, 0.0), 0.0)
                 arrays[band] = dest
 
+        if "SCL" in item_s2.assets:
+            scl_href = _sign_href(item_s2.assets["SCL"].href)
+            with rasterio.open(scl_href) as src_scl:
+                scl_dest = np.zeros((height, width), dtype=np.uint8)
+                reproject(
+                    source=rasterio.band(src_scl, 1),
+                    destination=scl_dest,
+                    src_transform=src_scl.transform,
+                    src_crs=src_scl.crs,
+                    dst_transform=dst_transform,
+                    dst_crs=dst_crs,
+                    resampling=Resampling.nearest,
+                )
+                scl_invalid = np.isin(scl_dest, [0, 1, 3, 8, 9, 10, 11])
+                valid_mask &= ~scl_invalid
+
         red, red_edge, nir, swir = (
             arrays["B04"],
             arrays["B05"],
@@ -122,9 +176,17 @@ class SentinelExtractor:
         ndvi = np.clip((nir - red) / (nir + red + eps), -1.0, 1.0)
         ndre = np.clip((nir - red_edge) / (nir + red_edge + eps), -1.0, 1.0)
         ndmi = np.clip((nir - swir) / (nir + swir + eps), -1.0, 1.0)
+        msi = compute_moisture_stress_index(swir, nir, eps=eps)
+
+        layers = [red, nir, ndvi, ndre, ndmi, msi]
+        band_names = ["B04_Red", "B08_NIR", "NDVI", "NDRE", "NDMI", "MSI"]
+        if has_b12 and "B12" in arrays:
+            nmdi = compute_nmdi(nir, swir, arrays["B12"], eps=eps)
+            layers.append(nmdi)
+            band_names.append("NMDI")
 
         nodata_val = -9999.0
-        output_stack = np.stack([red, nir, ndvi, ndre, ndmi], axis=0).astype(np.float32)
+        output_stack = np.stack(layers, axis=0).astype(np.float32)
         output_stack[:, ~valid_mask] = nodata_val
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -132,7 +194,7 @@ class SentinelExtractor:
             "driver": "GTiff",
             "height": height,
             "width": width,
-            "count": 5,
+            "count": len(layers),
             "dtype": rasterio.float32,
             "crs": dst_crs,
             "transform": dst_transform,
@@ -142,7 +204,7 @@ class SentinelExtractor:
 
         with rasterio.open(output_path, "w", **profile) as dst:
             dst.write(output_stack)
-            for idx, name in enumerate(["B04_Red", "B08_NIR", "NDVI", "NDRE", "NDMI"], start=1):
+            for idx, name in enumerate(band_names, start=1):
                 dst.set_band_description(idx, name)
 
         logger.info(f"Saved -> {output_path}")

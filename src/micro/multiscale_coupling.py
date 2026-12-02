@@ -103,7 +103,10 @@ def _sample_remote_macro_features(
                             w = block[ly - 1 : ly + 2, lx - 1 : lx + 2]
                             if w.shape == (3, 3) and not np.isnan(w).any():
                                 e_val, s_val, n_val, t_val = terrain_metrics_from_3x3(
-                                    w, cell_size_m=30.0
+                                    w,
+                                    cell_size_m=30.0,
+                                    lat_deg=float(lats[idx]),
+                                    res_deg=(abs(float(src.res[0])), abs(float(src.res[1]))),
                                 )
                                 elev_arr[idx] = e_val
                                 slope_arr[idx] = s_val
@@ -388,6 +391,150 @@ def aggregate_micro_crown_diagnostics(
     return stand_crowns
 
 
+def classify_structure_function_quadrants(
+    df: pd.DataFrame,
+    structure_col: str = "mean_cr_zscore",
+    function_col: str = "delta_ndmi",
+    structure_threshold: Optional[float] = None,
+    function_threshold: Optional[float] = None,
+    output_json_path: Optional[Path] = None,
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """
+    Classify forest compartments (stand_id = EGO_KOD_TAG_RESZLETKOD) into a 4-quadrant
+    2D Structure x Function screening matrix following Duero Basin (2026) Section 2.8 & Figure 7:
+    - Q1_Structurally_Buffered_Resilient: High Structural Allometry (>= struct_thr) & Stable Moisture (delta_ndmi >= func_thr)
+    - Q2_Acute_Canopy_Moisture_Loss: High Structural Allometry (>= struct_thr) & Severe Moisture Loss (delta_ndmi < func_thr)
+    - Q3_Chronic_Structural_Deficit: Low Structural Allometry (< struct_thr) & Stable Moisture (delta_ndmi >= func_thr)
+    - Q4_Compound_Structural_Spectral_Dieback: Low Structural Allometry (< struct_thr) & Severe Moisture Loss (delta_ndmi < func_thr)
+    """
+    from src.micro.stand_drought_analysis import ndmi_to_msi
+
+    out = df.copy()
+    if "stand_id" not in out.columns:
+        out["stand_id"] = normalize_stand_id(out)
+
+    if structure_col not in out.columns or not out[structure_col].notna().any():
+        if "mean_crown_chm_m" in out.columns and out["mean_crown_chm_m"].notna().any():
+            chm_s = out["mean_crown_chm_m"].to_numpy(dtype=np.float64)
+            out[structure_col] = (chm_s - np.nanmean(chm_s)) / max(float(np.nanstd(chm_s)), 1e-6)
+        elif "Magassag" in out.columns and out["Magassag"].notna().any():
+            h_s = out["Magassag"].to_numpy(dtype=np.float64)
+            out[structure_col] = (h_s - np.nanmean(h_s)) / max(float(np.nanstd(h_s)), 1e-6)
+        else:
+            out[structure_col] = 0.0
+
+    if "delta_msi" not in out.columns:
+        if {"drought_msi", "base_msi"}.issubset(out.columns):
+            out["delta_msi"] = out["drought_msi"] - out["base_msi"]
+        elif {"drought_ndmi", "base_ndmi"}.issubset(out.columns):
+            out["drought_msi"] = ndmi_to_msi(out["drought_ndmi"].to_numpy(dtype=np.float64))
+            out["base_msi"] = ndmi_to_msi(out["base_ndmi"].to_numpy(dtype=np.float64))
+            out["delta_msi"] = out["drought_msi"] - out["base_msi"]
+        elif "delta_ndmi" in out.columns:
+            out["delta_msi"] = -out["delta_ndmi"]
+
+    s_vals = out[structure_col].to_numpy(dtype=np.float64)
+    f_vals = out[function_col].to_numpy(dtype=np.float64)
+
+    valid_s = s_vals[np.isfinite(s_vals)]
+    valid_f = f_vals[np.isfinite(f_vals)]
+    s_thr = (
+        float(structure_threshold)
+        if structure_threshold is not None
+        else (float(np.median(valid_s)) if len(valid_s) > 0 else 0.0)
+    )
+    f_thr = (
+        float(function_threshold)
+        if function_threshold is not None
+        else (float(np.median(valid_f)) if len(valid_f) > 0 else 0.0)
+    )
+
+    quadrants: List[str] = []
+    for s_v, f_v in zip(s_vals, f_vals):
+        if not np.isfinite(s_v) or not np.isfinite(f_v):
+            quadrants.append("Unclassified_Incomplete_Coverage")
+        elif s_v >= s_thr and f_v >= f_thr:
+            quadrants.append("Q1_Structurally_Buffered_Resilient")
+        elif s_v >= s_thr and f_v < f_thr:
+            quadrants.append("Q2_Acute_Canopy_Moisture_Loss")
+        elif s_v < s_thr and f_v >= f_thr:
+            quadrants.append("Q3_Chronic_Structural_Deficit")
+        else:
+            quadrants.append("Q4_Compound_Structural_Spectral_Dieback")
+
+    out["screening_quadrant"] = quadrants
+
+    quadrant_order = [
+        "Q1_Structurally_Buffered_Resilient",
+        "Q2_Acute_Canopy_Moisture_Loss",
+        "Q3_Chronic_Structural_Deficit",
+        "Q4_Compound_Structural_Spectral_Dieback",
+        "Unclassified_Incomplete_Coverage",
+    ]
+    n_total = max(1, len(out))
+    quadrant_counts: Dict[str, Any] = {}
+    for q_name in quadrant_order:
+        sub = out[out["screening_quadrant"] == q_name]
+        if len(sub) == 0 and q_name == "Unclassified_Incomplete_Coverage":
+            continue
+        quadrant_counts[q_name] = {
+            "n_stands": int(len(sub)),
+            "share_pct": round(100.0 * len(sub) / n_total, 2),
+            "mean_structure_z": _round_finite(sub[structure_col].mean()) if len(sub) > 0 else None,
+            "mean_delta_ndmi": _round_finite(sub[function_col].mean()) if len(sub) > 0 else None,
+            "mean_delta_msi": _round_finite(sub["delta_msi"].mean())
+            if ("delta_msi" in sub.columns and len(sub) > 0)
+            else None,
+            "mean_hierarchical_risk": _round_finite(sub["hierarchical_risk_index"].mean())
+            if ("hierarchical_risk_index" in sub.columns and len(sub) > 0)
+            else None,
+        }
+
+    records: List[Dict[str, Any]] = []
+    valid_rows = out[out["screening_quadrant"] != "Unclassified_Incomplete_Coverage"].copy()
+    if "hierarchical_risk_index" in valid_rows.columns:
+        valid_rows = valid_rows.sort_values("hierarchical_risk_index", ascending=False)
+
+    for _, row in valid_rows.iterrows():
+        records.append(
+            {
+                "stand_id": str(row["stand_id"]),
+                "FFJ_KOD": int(row["FFJ_KOD"])
+                if ("FFJ_KOD" in row and pd.notna(row["FFJ_KOD"]))
+                else None,
+                "KOR": int(row["KOR"]) if ("KOR" in row and pd.notna(row["KOR"])) else None,
+                "structure_z": _round_finite(row.get(structure_col)),
+                "delta_ndmi": _round_finite(row.get(function_col)),
+                "delta_msi": _round_finite(row.get("delta_msi")),
+                "macro_exposure_prior": _round_finite(row.get("macro_exposure_prior")),
+                "hierarchical_risk_index": _round_finite(row.get("hierarchical_risk_index")),
+                "screening_quadrant": str(row["screening_quadrant"]),
+            }
+        )
+
+    payload: Dict[str, Any] = {
+        "experiment_suite": "stand_screening_quadrants",
+        "reference": "Duero Basin (2026) Section 2.8 & Figure 7 (2D Structure x Function Screening Matrix)",
+        "structure_axis": structure_col,
+        "function_axis": function_col,
+        "structure_threshold": _round_finite(s_thr),
+        "function_threshold": _round_finite(f_thr),
+        "n_total_stands": int(len(out)),
+        "n_classified_stands": int(len(valid_rows)),
+        "quadrant_summary": quadrant_counts,
+        "compartments": records,
+    }
+
+    if output_json_path is not None:
+        output_json_path.parent.mkdir(parents=True, exist_ok=True)
+        output_json_path.write_text(
+            json.dumps(payload, indent=2, allow_nan=False), encoding="utf-8"
+        )
+        logger.info(f"Saved 4-quadrant structure x function screening report -> {output_json_path}")
+
+    return out, payload
+
+
 def couple_macro_micro_vulnerability(
     use_remote: bool = True,
     config: Optional[Dict[str, Any]] = None,
@@ -413,6 +560,13 @@ def couple_macro_micro_vulnerability(
     out_summary = PROJECT_ROOT / m_paths.get(
         "multiscale_summary_json", "data/03_results/multiscale_coupling_summary.json"
     )
+    out_quadrants_json = PROJECT_ROOT / m_paths.get(
+        "stand_screening_quadrants_json", "data/03_results/stand_screening_quadrants.json"
+    )
+    out_indices_json = PROJECT_ROOT / m_paths.get(
+        "spectral_indices_comparison_json",
+        "data/03_results/stand_spectral_indices_comparison.json",
+    )
 
     if stand_s2_path.exists():
         gdf_stands = gpd.read_file(stand_s2_path, engine="pyogrio")
@@ -429,6 +583,26 @@ def couple_macro_micro_vulnerability(
     gdf_stands = align_gdf_crs(gdf_stands, target_crs)
     gdf_stands["stand_id"] = normalize_stand_id(gdf_stands)
     gdf_stands = gdf_stands.drop_duplicates(subset=["stand_id"]).reset_index(drop=True)
+
+    from src.micro.stand_drought_analysis import export_spectral_indices_comparison, ndmi_to_msi
+
+    if "drought_msi" not in gdf_stands.columns and "drought_ndmi" in gdf_stands.columns:
+        gdf_stands["drought_msi"] = ndmi_to_msi(
+            gdf_stands["drought_ndmi"].to_numpy(dtype=np.float64)
+        )
+    if "base_msi" not in gdf_stands.columns and "base_ndmi" in gdf_stands.columns:
+        gdf_stands["base_msi"] = ndmi_to_msi(gdf_stands["base_ndmi"].to_numpy(dtype=np.float64))
+    if "delta_msi" not in gdf_stands.columns and {"drought_msi", "base_msi"}.issubset(
+        gdf_stands.columns
+    ):
+        gdf_stands["delta_msi"] = gdf_stands["drought_msi"] - gdf_stands["base_msi"]
+    if "delta_ndvi" not in gdf_stands.columns and {"drought_ndvi", "base_ndvi"}.issubset(
+        gdf_stands.columns
+    ):
+        gdf_stands["delta_ndvi"] = gdf_stands["drought_ndvi"] - gdf_stands["base_ndvi"]
+
+    if "delta_ndmi" in gdf_stands.columns:
+        export_spectral_indices_comparison(gdf_stands, out_indices_json)
 
     macro_df, macro_source = compute_macro_exposure_priors(
         gdf_stands=gdf_stands,
@@ -452,8 +626,7 @@ def couple_macro_micro_vulnerability(
         spec_sev = np.clip((neg_delta - q05) / span, 0.0, 1.0)
         gdf_stands["stand_spectral_severity"] = np.where(np.isfinite(spec_sev), spec_sev, np.nan)
         sensitivity_components.append("stand_spectral_severity")
-
-    if (
+    elif (
         "predicted_vulnerability" in gdf_stands.columns
         and gdf_stands["predicted_vulnerability"].notna().any()
     ):
@@ -485,6 +658,13 @@ def couple_macro_micro_vulnerability(
         np.where(gdf_stands["hierarchical_risk_index"] >= q33, "Moderate", "Low"),
     )
 
+    gdf_stands, quadrant_payload = classify_structure_function_quadrants(
+        gdf_stands,
+        structure_col="mean_cr_zscore",
+        function_col="delta_ndmi",
+        output_json_path=out_quadrants_json,
+    )
+
     out_gpkg.parent.mkdir(parents=True, exist_ok=True)
     gdf_stands.to_file(
         out_gpkg, driver="GPKG", layer="multiscale_stand_vulnerability", engine="pyogrio"
@@ -510,6 +690,8 @@ def couple_macro_micro_vulnerability(
         }
         if "delta_ndmi" in gdf_stands.columns:
             agg_sp["mean_delta_ndmi"] = ("delta_ndmi", "mean")
+        if "delta_msi" in gdf_stands.columns:
+            agg_sp["mean_delta_msi"] = ("delta_msi", "mean")
         if "micro_allometry_stress_rate" in gdf_stands.columns:
             agg_sp["mean_crown_stress_rate"] = ("micro_allometry_stress_rate", "mean")
 
@@ -542,6 +724,7 @@ def couple_macro_micro_vulnerability(
         },
         "cross_scale_spearman": {
             "macro_exposure_vs_delta_ndmi": _safe_spearman("macro_exposure_prior", "delta_ndmi"),
+            "macro_exposure_vs_delta_msi": _safe_spearman("macro_exposure_prior", "delta_msi"),
             "macro_exposure_vs_crown_stress": _safe_spearman(
                 "macro_exposure_prior", "micro_allometry_stress_rate"
             ),
@@ -550,6 +733,7 @@ def couple_macro_micro_vulnerability(
                 "delta_ndmi", "micro_allometry_stress_rate"
             ),
         },
+        "screening_quadrant_summary": quadrant_payload["quadrant_summary"],
         "species_vulnerability_ranking": species_summary,
     }
     if "delta_ndmi" in gdf_stands.columns and gdf_stands["delta_ndmi"].notna().any():

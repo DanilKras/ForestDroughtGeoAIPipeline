@@ -103,21 +103,32 @@ def generate_risk_map() -> None:
             dem_crs = src.crs
             dem_shape = elevation_matrix.shape
 
-            cols = np.arange(window.width)
-            rows = np.arange(window.height)
-            grid_lons, _ = transform * (cols, np.zeros_like(cols))
-            _, grid_lats = transform * (np.zeros_like(rows), rows)
+            cols = np.arange(window.width, dtype=np.float64) + 0.5
+            rows = np.arange(window.height, dtype=np.float64) + 0.5
+            grid_lons, _ = transform @ (cols, np.full_like(cols, 0.5))
+            _, grid_lats = transform @ (np.full_like(rows, 0.5), rows)
 
-    cell_size_m = 30.0
-    dy, dx = np.gradient(elevation_matrix, cell_size_m, cell_size_m)
+    earth_radius_m = 6371008.8
+    dlon_deg = abs(float(transform.a)) if abs(float(transform.a)) > 0 else (1.0 / 3600.0)
+    dlat_deg = abs(float(transform.e)) if abs(float(transform.e)) > 0 else (1.0 / 3600.0)
+    dy_m = max(earth_radius_m * float(np.radians(dlat_deg)), 1e-3)
+    lat_rad_rows = np.radians(np.clip(np.abs(grid_lats), 0.0, 89.9))[:, np.newaxis]
+    dx_m_rows = np.maximum(
+        earth_radius_m * np.cos(lat_rad_rows) * float(np.radians(dlon_deg)), 1e-3
+    )
+
+    dy_raw, dx_raw = np.gradient(elevation_matrix)
+    dy = dy_raw / dy_m
+    dx = dx_raw / dx_m_rows
     slope_rad = np.arctan(np.sqrt(dx**2 + dy**2))
     slope_matrix = np.degrees(slope_rad).astype(np.float32)
 
     aspect_rad = np.arctan2(-dy, dx)
     northness_matrix = np.cos(aspect_rad).astype(np.float32)
 
+    eff_cell_m = np.sqrt(dx_m_rows * dy_m)
     slope_safe = np.maximum(slope_rad, 0.001)
-    twi_matrix = np.clip(np.log(cell_size_m / np.tan(slope_safe)), 0.0, 15.0).astype(np.float32)
+    twi_matrix = np.clip(np.log(eff_cell_m / np.tan(slope_safe)), 0.0, 15.0).astype(np.float32)
 
     logger.info("Aligning ESA WorldCover (10 m) to target grid...")
     search_lc = catalog.search(collections=["esa-worldcover"], bbox=bbox)

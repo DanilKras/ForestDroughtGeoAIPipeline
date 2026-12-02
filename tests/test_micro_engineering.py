@@ -577,3 +577,364 @@ def test_corrupt_norm_stats_logs_warning_in_train_get_dataloaders(
     val_loader.dataset.close()
     assert "Failed to parse existing" in caplog.text
     assert "channels" in norm_path.read_text(encoding="utf-8")
+
+
+def test_join_crowns_to_stands_preserves_multiple_crowns_per_stand() -> None:
+    from src.micro.prepare_spatial_dataset import join_crowns_to_stands
+
+    stand_poly = box(500000.0, 250000.0, 500100.0, 250100.0)
+    gdf_stands = gpd.GeoDataFrame(
+        {
+            "FFJ_KOD": [111],
+            "KOR": [65],
+            "EGO_KOD": [1],
+            "TAG": [12],
+            "RESZLETKOD": ["A"],
+            "TERULET": [1.0],
+            "geometry": [stand_poly],
+        },
+        crs="EPSG:23700",
+    )
+
+    crowns = [box(500010.0 + i * 10.0, 250010.0, 500016.0 + i * 10.0, 250016.0) for i in range(5)]
+    gdf_crowns = gpd.GeoDataFrame(
+        {
+            "ID": [1, 2, 3, 4, 5],
+            "FFJ_KOD": [np.nan, np.nan, np.nan, np.nan, np.nan],
+            "geometry": crowns,
+        },
+        crs="EPSG:23700",
+    )
+
+    joined = join_crowns_to_stands(gdf_crowns, gdf_stands, expected_crs="EPSG:23700")
+    assert len(joined) == 5
+    assert "FFJ_KOD_x" not in joined.columns
+    assert "FFJ_KOD_y" not in joined.columns
+    assert (joined["FFJ_KOD"] == 111).all()
+    assert (joined["KOR"] == 65).all()
+
+
+def test_latitude_adjusted_slope_derivatives_and_windowed_zonal_stats(tmp_path: Path) -> None:
+    from utils.geospatial import terrain_metrics_from_3x3
+
+    win_ew = np.array(
+        [
+            [100.0, 105.0, 110.0],
+            [100.0, 105.0, 110.0],
+            [100.0, 105.0, 110.0],
+        ],
+        dtype=np.float32,
+    )
+    _, slope_eq, _, _ = terrain_metrics_from_3x3(
+        win_ew, lat_deg=0.0, res_deg=(1.0 / 3600.0, 1.0 / 3600.0)
+    )
+    _, slope_60n, _, _ = terrain_metrics_from_3x3(
+        win_ew, lat_deg=60.0, res_deg=(1.0 / 3600.0, 1.0 / 3600.0)
+    )
+    assert slope_60n > slope_eq
+    assert np.isclose(np.tan(np.radians(slope_60n)) / np.tan(np.radians(slope_eq)), 2.0, rtol=1e-2)
+
+    raster_path = tmp_path / "s2_narrow.tif"
+    transform = from_origin(500000.0, 250000.0, 10.0, 10.0)
+    arr = np.zeros((5, 4, 4), dtype=np.float32)
+    arr[2, :, :] = 0.68  # NDVI
+    arr[3, :, :] = 0.35  # NDRE
+    arr[4, :, :] = 0.19  # NDMI
+    with rasterio.open(
+        raster_path,
+        "w",
+        driver="GTiff",
+        height=4,
+        width=4,
+        count=5,
+        dtype=rasterio.float32,
+        crs="EPSG:23700",
+        transform=transform,
+        nodata=-9999.0,
+    ) as dst:
+        dst.write(arr)
+        for idx, name in enumerate(["B04_Red", "B08_NIR", "NDVI", "NDRE", "NDMI"], start=1):
+            dst.set_band_description(idx, name)
+
+    narrow_poly = box(500000.5, 249998.5, 500001.5, 249999.5)
+    gdf_narrow = gpd.GeoDataFrame({"id": [1], "geometry": [narrow_poly]}, crs="EPSG:23700")
+    res_narrow = compute_stand_zonal_stats(gdf_narrow, raster_path, prefix="narrow")
+    assert np.isclose(res_narrow["narrow_ndvi"].iloc[0], 0.68, atol=1e-4)
+    assert np.isclose(res_narrow["narrow_ndmi"].iloc[0], 0.19, atol=1e-4)
+
+
+def test_visualize_denormalizes_channel_stats_and_scl_masking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import datetime
+
+    from src.micro import sentinel_extractor as se_mod
+    from src.micro.visualize import _denormalize_tensor, plot_tree_attention_audit
+
+    raw_t = torch.full((4, 8, 8), -1.0, dtype=torch.float32)
+    denorm_t = _denormalize_tensor(raw_t, [0.5, 0.5, 0.5, 0.4], [0.2, 0.2, 0.2, 0.1])
+    assert torch.allclose(denorm_t[:3], torch.full((3, 8, 8), 0.3))
+    assert torch.allclose(denorm_t[3], torch.full((8, 8), 0.3))
+
+    fig_path = tmp_path / "attn_audit.png"
+    plot_tree_attention_audit(
+        micro_tensor=torch.zeros((4, 32, 32)),
+        meso_tensor=torch.zeros((6, 5, 5)),
+        attn_weights=torch.full((4, 25), 1.0 / 25.0),
+        pred_prob=0.75,
+        true_label=1,
+        save_path=fig_path,
+        channel_stats={
+            "micro_mean": [0.4, 0.4, 0.4, 0.3],
+            "micro_std": [0.2, 0.2, 0.2, 0.1],
+            "meso_mean": [0.1, 0.3, 0.7, 0.6, 0.5, 0.4],
+            "meso_std": [0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
+        },
+    )
+    assert fig_path.exists()
+    band_files: dict[str, Path] = {}
+    for band, val in [("B04", 1500.0), ("B05", 2000.0), ("B08", 4000.0), ("B11", 2500.0)]:
+        p = tmp_path / f"scl_{band}.tif"
+        with rasterio.open(
+            p,
+            "w",
+            driver="GTiff",
+            height=2,
+            width=2,
+            count=1,
+            dtype=rasterio.float32,
+            crs="EPSG:23700",
+            transform=from_origin(500000.0, 250000.0, 10.0, 10.0),
+        ) as dst:
+            dst.write(np.full((1, 2, 2), val, dtype=np.float32))
+        band_files[band] = p
+
+    scl_p = tmp_path / "SCL.tif"
+    scl_arr = np.array([[[9, 4], [3, 4]]], dtype=np.uint8)  # 9=cloud, 3=shadow, 4=vegetation
+    with rasterio.open(
+        scl_p,
+        "w",
+        driver="GTiff",
+        height=2,
+        width=2,
+        count=1,
+        dtype=rasterio.uint8,
+        crs="EPSG:23700",
+        transform=from_origin(500000.0, 250000.0, 10.0, 10.0),
+    ) as dst:
+        dst.write(scl_arr)
+    band_files["SCL"] = scl_p
+
+    class _Asset:
+        def __init__(self, href: str) -> None:
+            self.href = href
+
+    class _Item:
+        def __init__(self) -> None:
+            self.id = "S2_SCL_SCENE"
+            self.datetime = datetime.datetime(2022, 7, 15, tzinfo=datetime.timezone.utc)
+            self.assets = {k: _Asset(str(v)) for k, v in band_files.items()}
+
+    monkeypatch.setattr(se_mod, "open_stac_catalog", lambda **_kw: object())
+    monkeypatch.setattr(se_mod.planetary_computer, "sign", lambda h: h)
+    extractor = se_mod.SentinelExtractor(
+        {
+            "micro": {
+                "sentinel": {"max_cloud_cover": 10, "collection_s2": "sentinel-2-l2a"},
+                "paths": {},
+            }
+        }
+    )
+    monkeypatch.setattr(extractor, "fetch_sentinel2_item", lambda *_a: _Item())
+
+    out_scl_tif = tmp_path / "composite_scl.tif"
+    extractor.export_period_composite(
+        date_range="2022-07-01/2022-07-31",
+        output_path=out_scl_tif,
+        bbox_wgs84=(17.0, 47.0, 17.1, 47.1),
+        dst_crs="EPSG:23700",
+        bounds=(500000.0, 249980.0, 500020.0, 250000.0),
+        res=10.0,
+    )
+    with rasterio.open(out_scl_tif) as src_out:
+        ndmi_band = src_out.read(5)
+        assert np.isclose(ndmi_band[0, 0], -9999.0)  # SCL=9 cloud masked
+        assert np.isclose(ndmi_band[1, 0], -9999.0)  # SCL=3 shadow masked
+        assert ndmi_band[0, 1] > -1.0  # SCL=4 valid vegetation
+
+
+def test_dcm_token_masking_and_cpe_radial_encoding() -> None:
+    from shapely.geometry import Point
+
+    from src.micro.model import CrownPositionalEncoding, MultiScaleForestFusion
+    from src.micro.tree_dataset import rasterize_crown_mask_tokens
+
+    crown_poly = box(500002.2, 249996.2, 500004.2, 249998.2)
+    px_mask, tok_mask = rasterize_crown_mask_tokens(
+        geom=crown_poly,
+        minx=500000.0,
+        miny=249994.0,
+        maxx=500006.4,
+        maxy=250000.4,
+        micro_size_px=32,
+        patch_size=4,
+    )
+    assert px_mask.shape == (32, 32)
+    assert tok_mask.shape == (8, 8)
+    assert bool(tok_mask[3, 3]) and bool(tok_mask[4, 4])
+    assert not bool(tok_mask[0, 0]) and not bool(tok_mask[7, 7])
+
+    tiny_pt = Point(499000.0, 249000.0)
+    _, fallback_mask = rasterize_crown_mask_tokens(
+        geom=tiny_pt,
+        minx=500000.0,
+        miny=249994.0,
+        maxx=500006.4,
+        maxy=250000.4,
+        micro_size_px=32,
+        patch_size=4,
+    )
+    assert int(fallback_mask.sum().item()) >= 1
+
+    cpe = CrownPositionalEncoding(grid_size=8, embed_dim=64)
+    rel_coords = cpe.rel_coords.reshape(8, 8, 3)
+    r_center = float(rel_coords[3, 3, 2].item())
+    r_corner = float(rel_coords[0, 0, 2].item())
+    assert r_corner > r_center
+    pe_out = cpe(batch_size=2, crown_mask=tok_mask.unsqueeze(0).expand(2, -1, -1))
+    assert pe_out.shape == (2, 65, 64)
+
+    torch.manual_seed(42)
+    model_dcm = MultiScaleForestFusion(
+        embed_dim=64,
+        num_heads=4,
+        vit_depth=2,
+        num_species=3,
+        use_dcm=True,
+        use_cpe=True,
+        micro_backbone="custom_vit",
+    )
+    model_dcm.eval()
+    micro_in = torch.randn(1, 4, 32, 32, requires_grad=True)
+    meso_in = torch.randn(1, 6, 5, 5)
+    out = model_dcm(
+        micro_in,
+        meso_in,
+        crown_mask=tok_mask.reshape(1, -1),
+        return_attention=True,
+    )
+    out["stress_logits"].sum().backward()
+    assert micro_in.grad is not None
+    corner_grad_norm = float(micro_in.grad[0, :, :4, :4].abs().sum().item())
+    center_grad_norm = float(micro_in.grad[0, :, 12:20, 12:20].abs().sum().item())
+    assert corner_grad_norm == 0.0
+    assert center_grad_norm > 0.0
+
+
+def test_dinov2_vits14_backbone_and_differential_lr() -> None:
+    from src.micro.model import MultiScaleForestFusion
+    from src.micro.train import DINOV2_BACKBONE_LR, LR, _build_optimizer
+
+    model_dino = MultiScaleForestFusion(
+        embed_dim=64,
+        num_heads=4,
+        vit_depth=2,
+        num_species=4,
+        use_dcm=True,
+        use_cpe=True,
+        micro_backbone="dinov2_vits14",
+        dinov2_pretrained=False,
+    )
+    opt = _build_optimizer(model_dino)
+    assert len(opt.param_groups) == 2
+    lrs = sorted([float(pg["lr"]) for pg in opt.param_groups])
+    assert np.isclose(lrs[0], DINOV2_BACKBONE_LR)
+    assert np.isclose(lrs[1], LR)
+
+    micro = torch.randn(2, 4, 32, 32)
+    meso = torch.randn(2, 6, 5, 5)
+    mask = torch.ones((2, 64), dtype=torch.bool)
+    out = model_dino(micro, meso, crown_mask=mask)
+    assert out["stress_logits"].shape == (2,)
+
+
+def test_msi_calculation_and_four_quadrant_classification(tmp_path: Path) -> None:
+    import pandas as pd
+
+    from src.micro.multiscale_coupling import classify_structure_function_quadrants
+    from src.micro.sentinel_extractor import compute_moisture_stress_index, compute_nmdi
+    from src.micro.stand_drought_analysis import ndmi_to_msi
+
+    swir_b11 = np.array([[2500.0, 1500.0]], dtype=np.float32)
+    nir_b08 = np.array([[5000.0, 3000.0]], dtype=np.float32)
+    swir2_b12 = np.array([[1500.0, 1000.0]], dtype=np.float32)
+
+    msi = compute_moisture_stress_index(swir_b11, nir_b08)
+    assert np.allclose(msi, np.array([[0.5, 0.5]], dtype=np.float32), atol=1e-5)
+
+    ndmi = (nir_b08 - swir_b11) / (nir_b08 + swir_b11)
+    msi_from_ndmi = ndmi_to_msi(ndmi)
+    assert np.allclose(msi_from_ndmi, msi, atol=1e-4)
+
+    nmdi = compute_nmdi(nir_b08, swir_b11, swir2_b12)
+    expected_nmdi_0 = (5000.0 - (2500.0 - 1500.0)) / (5000.0 + (2500.0 - 1500.0))
+    assert np.isclose(nmdi[0, 0], expected_nmdi_0, atol=1e-5)
+
+    df_stands = pd.DataFrame(
+        {
+            "stand_id": ["1_10_A", "1_10_B", "1_10_C", "1_10_D"],
+            "FFJ_KOD": [111, 111, 211, 211],
+            "KOR": [60, 70, 80, 90],
+            "mean_cr_zscore": [0.8, 0.7, -1.2, -1.5],
+            "delta_ndmi": [0.05, -0.12, 0.04, -0.15],
+            "hierarchical_risk_index": [0.20, 0.55, 0.48, 0.88],
+        }
+    )
+    quad_json = tmp_path / "quadrants.json"
+    classified_df, payload = classify_structure_function_quadrants(
+        df_stands,
+        structure_col="mean_cr_zscore",
+        function_col="delta_ndmi",
+        structure_threshold=0.0,
+        function_threshold=0.0,
+        output_json_path=quad_json,
+    )
+    assert quad_json.exists()
+    q_list = classified_df["screening_quadrant"].tolist()
+    assert q_list == [
+        "Q1_Structurally_Buffered_Resilient",
+        "Q2_Acute_Canopy_Moisture_Loss",
+        "Q3_Chronic_Structural_Deficit",
+        "Q4_Compound_Structural_Spectral_Dieback",
+    ]
+    assert payload["n_classified_stands"] == 4
+    assert payload["quadrant_summary"]["Q4_Compound_Structural_Spectral_Dieback"]["n_stands"] == 1
+
+
+def test_macro_robust_cwd_climatology_excludes_extremes() -> None:
+    import pandas as pd
+
+    from src.macro.generate_drought_labels import (
+        assign_anomaly_zscore_labels,
+        compute_robust_cwd_climatology,
+    )
+
+    rng = np.random.default_rng(42)
+    normal_years = 100.0 + rng.normal(0.0, 8.0, size=(10, 3))
+    extreme_spike = np.full((1, 3), 500.0)
+    cwd_matrix = np.vstack([normal_years, extreme_spike])
+
+    naive_mu = np.mean(cwd_matrix, axis=0)
+    robust_mu, robust_sigma = compute_robust_cwd_climatology(cwd_matrix, outlier_z_threshold=1.5)
+    assert np.all(np.abs(robust_mu - 100.0) < 10.0)
+    assert np.all(naive_mu - robust_mu > 25.0)
+    assert np.all(robust_sigma < 20.0)
+
+    df_z = pd.DataFrame(
+        {"z_cwd_t": np.concatenate([np.full(40, 2.0), np.full(40, 0.2), np.full(10, 1.25)])}
+    )
+    labeled = assign_anomaly_zscore_labels(
+        df_z, z_col="z_cwd_t", stressed_z_min=1.5, resilient_z_max=1.0
+    )
+    assert set(labeled["target"].unique()) == {0, 1}
+    assert len(labeled) == 80

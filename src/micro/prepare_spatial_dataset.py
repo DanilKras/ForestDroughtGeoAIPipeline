@@ -367,31 +367,50 @@ def build_train_species_mapping(
     return mapping
 
 
+def join_crowns_to_stands(
+    gdf_crowns: gpd.GeoDataFrame,
+    gdf_stands: gpd.GeoDataFrame,
+    expected_crs: str = MICRO_CRS,
+) -> gpd.GeoDataFrame:
+    """
+    Spatially join crown centroids to forest stand polygons, deduplicating on the
+    left crown index so multiple crowns per stand are preserved without _x/_y suffixes.
+    """
+    out = align_gdf_crs(gdf_crowns.copy(), expected_crs)
+    stands = align_gdf_crs(gdf_stands, expected_crs)
+
+    pts = out[["geometry"]].copy()
+    pts["centroid"] = out.geometry.centroid
+    pts = pts.set_geometry("centroid").set_crs(expected_crs)
+
+    stand_attr_cols = [
+        c
+        for c in ("FFJ_KOD", "KOR", "EGO_KOD", "TAG", "RESZLETKOD", "TERULET")
+        if c in stands.columns
+    ]
+    joined = gpd.sjoin(
+        pts,
+        stands[[*stand_attr_cols, "geometry"]],
+        how="inner",
+        predicate="intersects",
+    )
+    joined = joined.loc[~joined.index.duplicated(keep="first")]
+
+    for col in stand_attr_cols:
+        mapped = joined[col].reindex(out.index)
+        if col in out.columns:
+            out[col] = mapped.combine_first(out[col])
+        else:
+            out[col] = mapped
+    return out
+
+
 def run_pipeline() -> None:
     gdf_crowns = align_gdf_crs(gpd.read_file(PATH_CROWNS_SHP, engine="pyogrio"), MICRO_CRS)
     gdf_stands = align_gdf_crs(gpd.read_file(PATH_STANDS_SHP, engine="pyogrio"), MICRO_CRS)
 
     gdf_crowns = enrich_crowns_with_height(gdf_crowns, PATH_DRM_TIF, expected_crs=MICRO_CRS)
-
-    gdf_crowns_pts = gdf_crowns[["geometry"]].copy()
-    gdf_crowns_pts["centroid"] = gdf_crowns.geometry.centroid
-    gdf_crowns_pts = gdf_crowns_pts.set_geometry("centroid").set_crs(MICRO_CRS)
-
-    join_cols = ["FFJ_KOD", "KOR", "EGO_KOD", "TAG", "RESZLETKOD", "TERULET", "geometry"]
-    joined = gpd.sjoin(
-        gdf_crowns_pts,
-        gdf_stands[[c for c in join_cols if c in gdf_stands.columns]],
-        how="inner",
-        predicate="intersects",
-    )
-
-    joined = joined.drop_duplicates(subset=["index_right"] if "index_right" in joined else None)
-    gdf_crowns = gdf_crowns.merge(
-        joined[["FFJ_KOD", "KOR", "EGO_KOD", "TAG", "RESZLETKOD", "TERULET"]],
-        left_index=True,
-        right_index=True,
-        how="left",
-    )
+    gdf_crowns = join_crowns_to_stands(gdf_crowns, gdf_stands, expected_crs=MICRO_CRS)
 
     gdf_clean = gdf_crowns[(gdf_crowns["FFJ_KOD"] > 0) & (gdf_crowns["chm_max"] >= 5.0)].copy()
     gdf_clean["age_class"] = (gdf_clean["KOR"] // 10) * 10
@@ -506,7 +525,9 @@ def validate_first_batch() -> None:
         pred_prob=probs[0].item(),
         true_label=int(batch["label"][0].item()),
         save_path=PROCESSED_DIR / "tree_attention_sample.png",
+        channel_stats=train_ds.channel_stats,
     )
+    train_ds.close()
 
 
 if __name__ == "__main__":

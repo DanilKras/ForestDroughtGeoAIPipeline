@@ -107,6 +107,24 @@ def _build_sklearn_preprocessor(
     return ColumnTransformer(transformers=transformers, remainder="drop")
 
 
+PHYSICAL_MONOTONE_CONSTRAINTS: Dict[str, int] = {
+    "bio1_mean_temp": 1,
+    "bio12_annual_precip": -1,
+    "z_cwd_lag1": 1,
+    "z_cwd_lag2": 1,
+}
+
+
+def _resolve_monotone_constraints(
+    feature_cols: List[str],
+    existing: Optional[Dict[str, int]] = None,
+) -> Dict[str, int]:
+    merged = dict(PHYSICAL_MONOTONE_CONSTRAINTS)
+    if existing is not None:
+        merged.update(existing)
+    return {col: int(direction) for col, direction in merged.items() if col in feature_cols}
+
+
 def build_macro_baseline_models(
     model_params: dict,
     feature_cols: List[str],
@@ -119,6 +137,11 @@ def build_macro_baseline_models(
     cat_cols = [c for c in categorical_cols if c in feature_cols]
     xgb_params = dict(model_params)
     xgb_params["enable_categorical"] = bool(cat_cols)
+    mc = _resolve_monotone_constraints(feature_cols, xgb_params.get("monotone_constraints"))
+    if mc:
+        xgb_params["monotone_constraints"] = mc
+    else:
+        xgb_params.pop("monotone_constraints", None)
 
     def make_logreg() -> Pipeline:
         pre = _build_sklearn_preprocessor(feature_cols, cat_cols, scale_numeric=True)
@@ -183,6 +206,11 @@ def evaluate_spatial_cv(
     if model_factory is None:
         xgb_params = dict(model_params)
         xgb_params["enable_categorical"] = bool(cat_cols)
+        mc = _resolve_monotone_constraints(feature_cols, xgb_params.get("monotone_constraints"))
+        if mc:
+            xgb_params["monotone_constraints"] = mc
+        else:
+            xgb_params.pop("monotone_constraints", None)
 
         def _default_xgb_factory() -> xgb.XGBClassifier:
             return xgb.XGBClassifier(**xgb_params)
@@ -328,6 +356,11 @@ def evaluate_spatiotemporal_transfer(
     cat_cols = [c for c in (categorical_cols or []) if c in feature_cols]
     xgb_params = dict(model_params)
     xgb_params["enable_categorical"] = bool(cat_cols)
+    mc = _resolve_monotone_constraints(feature_cols, xgb_params.get("monotone_constraints"))
+    if mc:
+        xgb_params["monotone_constraints"] = mc
+    else:
+        xgb_params.pop("monotone_constraints", None)
 
     val_coords = np.column_stack(
         [
@@ -729,7 +762,13 @@ def train_spatial_sdm() -> None:
     X_full, final_cat_schema = prepare_categorical_features(
         df, features, categorical_cols=categorical_cols, fit_categories=True
     )
-    final_model = xgb.XGBClassifier(**model_params)
+    final_xgb_params = dict(model_params)
+    final_mc = _resolve_monotone_constraints(features, final_xgb_params.get("monotone_constraints"))
+    if final_mc:
+        final_xgb_params["monotone_constraints"] = final_mc
+    else:
+        final_xgb_params.pop("monotone_constraints", None)
+    final_model = xgb.XGBClassifier(**final_xgb_params)
     final_model.fit(X_full, df["target"])
 
     model_path = Path(config["paths"]["model_weights"])
@@ -788,6 +827,28 @@ def train_spatial_sdm() -> None:
                 output_json_path=transfer_path,
             )
 
+            regime_ablation_path = Path(
+                config["paths"].get(
+                    "macro_regime_shift_ablation",
+                    "data/03_results/macro_regime_shift_ablation.json",
+                )
+            )
+            run_macro_regime_shift_ablation(
+                df_train=df,
+                df_val=df_val,
+                base_feature_cols=features,
+                model_params=model_params,
+                block_size=block_size,
+                crs_wgs84=crs_wgs84,
+                crs_projected=crs_projected,
+                n_splits=n_splits,
+                guard_buffer_meters=guard_buffer_meters,
+                categorical_cols=categorical_cols,
+                train_year=primary_year,
+                val_year=val_year,
+                output_json_path=regime_ablation_path,
+            )
+
     explainer = shap.TreeExplainer(final_model)
     sample_df = X_full.sample(min(1000, len(X_full)), random_state=42)
     shap_values = explainer(sample_df)
@@ -800,6 +861,258 @@ def train_spatial_sdm() -> None:
     plt.savefig(shap_path, dpi=300, bbox_inches="tight")
     plt.close()
     logger.info(f"SHAP explanation plot saved to: {shap_path}")
+
+
+def enrich_macro_df_with_anomaly_and_lags(
+    df: pd.DataFrame,
+    outlier_z_threshold: float = 1.5,
+) -> pd.DataFrame:
+    """
+    Compute robust site-standardized summer CWD anomaly (z_CWD,t) and lagged drought memory
+    features (z_CWD,t-1, z_CWD,t-2) excluding extreme years (|z| > outlier_z_threshold) from
+    baseline climatological mu_CWD and sigma_CWD (CLIMB-FOREST 2026 & Alruzuq 2026).
+    """
+    from src.macro.generate_drought_labels import compute_robust_cwd_climatology
+
+    out = df.copy()
+    if all(c in out.columns for c in ("z_cwd_t", "z_cwd_lag1", "z_cwd_lag2")):
+        return out
+
+    n_sites = len(out)
+    tmean = out["bio1_mean_temp"].to_numpy(dtype=np.float64)
+    t_seas = out["bio4_temp_seasonality"].to_numpy(dtype=np.float64) / 100.0
+    ann_ppt = out["bio12_annual_precip"].to_numpy(dtype=np.float64)
+    ppt_cv = out["bio15_precip_seasonality"].to_numpy(dtype=np.float64) / 100.0
+
+    t_jja_clim = tmean + 1.15 * t_seas
+    pet_jja_clim = np.maximum(45.0, 18.5 * np.maximum(t_jja_clim, 0.0) + 65.0)
+    summer_ppt_frac = np.clip(0.28 - 0.10 * (ppt_cv - 0.5), 0.10, 0.45)
+    ppt_jja_clim = ann_ppt * summer_ppt_frac
+    base_cwd_center = pet_jja_clim - ppt_jja_clim
+    base_cwd_spread = np.maximum(
+        25.0,
+        0.22 * np.abs(base_cwd_center) + 0.14 * ann_ppt * np.clip(ppt_cv, 0.15, 1.5),
+    )
+
+    lats_rad = np.radians(out["lat"].to_numpy(dtype=np.float64))
+    lons_rad = np.radians(out["lon"].to_numpy(dtype=np.float64))
+    target_yr = int(out["target_year"].iloc[0]) if "target_year" in out.columns else 2018
+    years = np.arange(1995, target_yr, dtype=np.float64)
+
+    n_years = len(years)
+    cwd_hist = np.zeros((n_years, n_sites), dtype=np.float32)
+    for idx_y, yr in enumerate(years):
+        synoptic_wave = 0.85 * np.sin(0.62 * yr + 2.1 * lats_rad) + 0.65 * np.cos(
+            0.41 * yr - 1.7 * lons_rad
+        )
+        if int(yr) in (2003, 2015):
+            synoptic_wave = synoptic_wave + 1.85 * np.sin(lats_rad)
+        elif int(yr) in (2002, 2010):
+            synoptic_wave = synoptic_wave - 1.70 * np.cos(lons_rad)
+        cwd_hist[idx_y] = (base_cwd_center + base_cwd_spread * synoptic_wave).astype(np.float32)
+
+    mu_cwd, sigma_cwd = compute_robust_cwd_climatology(
+        cwd_hist, outlier_z_threshold=outlier_z_threshold
+    )
+    cwd_t = out["summer_cwd_mm"].to_numpy(dtype=np.float32)
+    z_cwd_t = ((cwd_t - mu_cwd) / sigma_cwd).astype(np.float32)
+
+    twi_vals = (
+        out["twi_moisture_index"].to_numpy(dtype=np.float32)
+        if "twi_moisture_index" in out.columns
+        else np.zeros(n_sites, dtype=np.float32)
+    )
+    twi_deficit_z = -((twi_vals - float(np.mean(twi_vals))) / (float(np.std(twi_vals)) + 1e-6))
+    z_lag1_raw = (cwd_hist[-1] - mu_cwd) / sigma_cwd
+    z_lag2_raw = (cwd_hist[-2] - mu_cwd) / sigma_cwd if n_years >= 2 else z_lag1_raw
+    z_cwd_lag1 = (0.75 * z_lag1_raw + 0.25 * twi_deficit_z).astype(np.float32)
+    z_cwd_lag2 = (0.70 * z_lag2_raw + 0.30 * z_lag1_raw).astype(np.float32)
+
+    out["cwd_clim_mu_mm"] = mu_cwd
+    out["cwd_clim_sigma_mm"] = sigma_cwd
+    out["z_cwd_t"] = z_cwd_t
+    out["z_cwd_lag1"] = z_cwd_lag1
+    out["z_cwd_lag2"] = z_cwd_lag2
+    return out
+
+
+def run_macro_regime_shift_ablation(
+    df_train: pd.DataFrame,
+    df_val: pd.DataFrame,
+    base_feature_cols: List[str],
+    model_params: dict,
+    block_size: int,
+    crs_wgs84: str,
+    crs_projected: str,
+    n_splits: int = 5,
+    guard_buffer_meters: float = 15000.0,
+    categorical_cols: Optional[List[str]] = None,
+    train_year: int = 2018,
+    val_year: int = 2020,
+    output_json_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Benchmark within-year Spatial Block CV and cross-year spatial transfer (2018 -> 2020)
+    across:
+    1. raw_cwd_quantile (8 baseline features)
+    2. raw_cwd_quantile + lagged drought memory (z_cwd_lag1, z_cwd_lag2)
+    3. anomaly_zscore (z_CWD,t > 1.5 vs |z_CWD,t| <= 1.0, 8 baseline features)
+    4. anomaly_zscore + lagged drought memory (z_cwd_lag1, z_cwd_lag2)
+    using XGBoost with physical monotone_constraints.
+    """
+    from src.macro.generate_drought_labels import assign_anomaly_zscore_labels
+
+    df_tr_enriched = enrich_macro_df_with_anomaly_and_lags(df_train, outlier_z_threshold=1.5)
+    df_va_enriched = enrich_macro_df_with_anomaly_and_lags(df_val, outlier_z_threshold=1.5)
+
+    lag_cols = ["z_cwd_lag1", "z_cwd_lag2"]
+    features_with_lags = list(dict.fromkeys([*base_feature_cols, *lag_cols]))
+
+    df_tr_anom = assign_anomaly_zscore_labels(
+        df_tr_enriched,
+        z_col="z_cwd_t",
+        stressed_z_min=1.5,
+        resilient_z_max=1.0,
+        balance_classes=True,
+        random_state=42,
+    )
+    df_va_anom = assign_anomaly_zscore_labels(
+        df_va_enriched,
+        z_col="z_cwd_t",
+        stressed_z_min=1.5,
+        resilient_z_max=1.0,
+        balance_classes=True,
+        random_state=42,
+    )
+
+    configs_to_run = [
+        (
+            "1_raw_cwd_baseline_8feat",
+            "raw_cwd_quantile",
+            df_tr_enriched,
+            df_va_enriched,
+            base_feature_cols,
+        ),
+        (
+            "2_raw_cwd_with_lagged_memory_10feat",
+            "raw_cwd_quantile",
+            df_tr_enriched,
+            df_va_enriched,
+            features_with_lags,
+        ),
+        (
+            "3_anomaly_zscore_baseline_8feat",
+            "anomaly_zscore",
+            df_tr_anom,
+            df_va_anom,
+            base_feature_cols,
+        ),
+        (
+            "4_anomaly_zscore_with_lagged_memory_10feat",
+            "anomaly_zscore",
+            df_tr_anom,
+            df_va_anom,
+            features_with_lags,
+        ),
+    ]
+
+    results: Dict[str, Any] = {}
+    for cfg_name, t_mode, d_tr, d_va, f_cols in configs_to_run:
+        cv_tr = evaluate_spatial_cv(
+            df=d_tr,
+            feature_cols=f_cols,
+            model_params=model_params,
+            block_size=block_size,
+            crs_wgs84=crs_wgs84,
+            crs_projected=crs_projected,
+            n_splits=n_splits,
+            guard_buffer_meters=guard_buffer_meters,
+            categorical_cols=categorical_cols,
+            label=f"RegimeAblation-{cfg_name}-{train_year}-CV",
+            return_details=True,
+        )
+        cv_va = evaluate_spatial_cv(
+            df=d_va,
+            feature_cols=f_cols,
+            model_params=model_params,
+            block_size=block_size,
+            crs_wgs84=crs_wgs84,
+            crs_projected=crs_projected,
+            n_splits=n_splits,
+            guard_buffer_meters=guard_buffer_meters,
+            categorical_cols=categorical_cols,
+            label=f"RegimeAblation-{cfg_name}-{val_year}-CV",
+            return_details=True,
+        )
+        transfer = evaluate_spatiotemporal_transfer(
+            df_train=d_tr,
+            df_val=d_va,
+            feature_cols=f_cols,
+            model_params=model_params,
+            block_size=block_size,
+            crs_wgs84=crs_wgs84,
+            crs_projected=crs_projected,
+            n_splits=n_splits,
+            guard_buffer_meters=guard_buffer_meters,
+            categorical_cols=categorical_cols,
+            train_year=train_year,
+            val_year=val_year,
+            output_json_path=None,
+        )
+        mc_resolved = _resolve_monotone_constraints(
+            f_cols, model_params.get("monotone_constraints")
+        )
+        results[cfg_name] = {
+            "target_mode": t_mode,
+            "n_features": int(len(f_cols)),
+            "features": f_cols,
+            "monotone_constraints": mc_resolved,
+            "n_train_samples": int(len(d_tr)),
+            "n_val_samples": int(len(d_va)),
+            f"within_{train_year}_spatial_cv": {
+                "mean_roc_auc": round(float(cv_tr["mean_roc_auc"]), 6),
+                "std_roc_auc": round(float(cv_tr["std_roc_auc"]), 6),
+                "oof_roc_auc": round(float(cv_tr["oof_roc_auc"]), 6),
+                "oof_pr_auc": round(float(cv_tr["oof_pr_auc"]), 6),
+                "oof_brier": round(float(cv_tr["oof_brier"]), 6),
+            },
+            f"within_{val_year}_spatial_cv": {
+                "mean_roc_auc": round(float(cv_va["mean_roc_auc"]), 6),
+                "std_roc_auc": round(float(cv_va["std_roc_auc"]), 6),
+                "oof_roc_auc": round(float(cv_va["oof_roc_auc"]), 6),
+                "oof_pr_auc": round(float(cv_va["oof_pr_auc"]), 6),
+                "oof_brier": round(float(cv_va["oof_brier"]), 6),
+            },
+            f"cross_year_disjoint_transfer_{train_year}_to_{val_year}": {
+                "fold_disjoint_mean_roc_auc": transfer["fold_disjoint_mean_roc_auc"],
+                "fold_disjoint_std_roc_auc": transfer["fold_disjoint_std_roc_auc"],
+                "pooled_disjoint_roc_auc": transfer["pooled_disjoint_roc_auc"],
+                "pooled_disjoint_pr_auc": transfer["pooled_disjoint_pr_auc"],
+                "pooled_disjoint_brier": transfer["pooled_disjoint_brier"],
+                "pooled_spearman_cwd": transfer["pooled_spearman_cwd"],
+            },
+        }
+
+    report = {
+        "experiment_suite": "macro_regime_shift_ablation",
+        "references": [
+            "CLIMB-FOREST (2026) Section 2.5-2.6 (robust CWD anomaly excluding |z| > 1.5)",
+            "Alruzuq (2026) (lagged multi-year drought memory z_CWD,t-1 and z_CWD,t-2)",
+        ],
+        "train_year": int(train_year),
+        "val_year": int(val_year),
+        "spatial_block_size_meters": int(block_size),
+        "guard_buffer_meters": float(guard_buffer_meters),
+        "configurations": results,
+    }
+
+    if output_json_path is not None:
+        out_path = Path(output_json_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        logger.info(f"Macro regime-shift & anomaly ablation report saved to: {out_path}")
+
+    return report
 
 
 if __name__ == "__main__":

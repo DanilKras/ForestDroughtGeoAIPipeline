@@ -1,9 +1,22 @@
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional
 
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
+
+
+def _denormalize_tensor(
+    tensor: torch.Tensor,
+    mean_seq: Optional[list[float]],
+    std_seq: Optional[list[float]],
+) -> torch.Tensor:
+    out = tensor.detach().cpu().float()
+    if mean_seq is not None and std_seq is not None and len(mean_seq) == out.shape[0]:
+        mean_t = torch.tensor(mean_seq, dtype=torch.float32).view(-1, 1, 1)
+        std_t = torch.tensor(std_seq, dtype=torch.float32).view(-1, 1, 1)
+        out = out * std_t + mean_t
+    return out
 
 
 def plot_tree_attention_audit(
@@ -13,13 +26,25 @@ def plot_tree_attention_audit(
     pred_prob: float,
     true_label: int,
     save_path: Optional[Path] = None,
+    channel_stats: Optional[Dict[str, Any]] = None,
 ) -> None:
-    mean_attn = attn_weights.mean(dim=0).cpu().numpy().reshape(5, 5)
+    mean_attn = attn_weights.detach().mean(dim=0).cpu().numpy().reshape(5, 5)
 
-    rgb = np.clip(micro_tensor[:3].permute(1, 2, 0).cpu().numpy(), 0.0, 1.0)
-    chm = micro_tensor[3].cpu().numpy() * 50.0
-    ndvi = meso_tensor[2].cpu().numpy() * 2.0 - 1.0
-    ndmi = meso_tensor[3].cpu().numpy() * 2.0 - 1.0
+    micro_denorm = _denormalize_tensor(
+        micro_tensor,
+        channel_stats.get("micro_mean") if channel_stats else None,
+        channel_stats.get("micro_std") if channel_stats else None,
+    )
+    meso_denorm = _denormalize_tensor(
+        meso_tensor,
+        channel_stats.get("meso_mean") if channel_stats else None,
+        channel_stats.get("meso_std") if channel_stats else None,
+    )
+
+    rgb = np.clip(micro_denorm[:3].permute(1, 2, 0).numpy(), 0.0, 1.0)
+    chm = np.clip(micro_denorm[3].numpy(), 0.0, 1.0) * 50.0
+    ndvi = np.clip(meso_denorm[2].numpy(), 0.0, 1.0) * 2.0 - 1.0
+    ndmi = np.clip(meso_denorm[3].numpy(), 0.0, 1.0) * 2.0 - 1.0
 
     fig, axes = plt.subplots(1, 5, figsize=(18, 4), dpi=200)
 

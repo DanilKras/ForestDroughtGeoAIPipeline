@@ -33,10 +33,13 @@ def _predict_loader(
         for batch in tqdm(loader, desc=f"Inference ({loader.dataset.split})"):
             micro = batch["micro"].to(DEVICE)
             meso = batch["meso"].to(DEVICE)
+            crown_mask = batch.get("crown_mask")
+            if crown_mask is not None:
+                crown_mask = crown_mask.to(DEVICE)
             labels = batch["label"].cpu().numpy()
             ids = batch["tree_id"]
 
-            outputs = model(micro, meso)
+            outputs = model(micro, meso, crown_mask=crown_mask)
             logits = outputs.get("stress_logits", outputs.get("logits", list(outputs.values())[0]))
             probs = torch.sigmoid(logits).float().cpu().numpy().flatten()
 
@@ -90,6 +93,9 @@ def evaluate_test_set(model_path: Optional[Path] = None) -> None:
     val_best_threshold = None
     modality_mode = str(t_cfg.get("modality_mode", "fusion"))
     target_mode = str(t_cfg.get("target_mode", "allometry_zscore"))
+    use_dcm = bool(t_cfg.get("use_dcm", False))
+    use_cpe = bool(t_cfg.get("use_cpe", False))
+    micro_backbone = str(t_cfg.get("micro_backbone", "custom_vit"))
 
     if isinstance(checkpoint, dict):
         species_to_idx = checkpoint.get("species_to_idx")
@@ -97,6 +103,9 @@ def evaluate_test_set(model_path: Optional[Path] = None) -> None:
         val_best_threshold = checkpoint.get("val_best_threshold")
         modality_mode = str(checkpoint.get("modality_mode", modality_mode))
         target_mode = str(checkpoint.get("target_mode", target_mode))
+        use_dcm = bool(checkpoint.get("use_dcm", use_dcm))
+        use_cpe = bool(checkpoint.get("use_cpe", use_cpe))
+        micro_backbone = str(checkpoint.get("micro_backbone", micro_backbone))
 
     if species_to_idx is None and species_mapping_path.exists():
         loaded_sp = json.loads(species_mapping_path.read_text(encoding="utf-8"))
@@ -152,11 +161,14 @@ def evaluate_test_set(model_path: Optional[Path] = None) -> None:
         patch_size=int(t_cfg.get("patch_size", 4)),
         meso_size_px=meso_size_px,
         modality_mode=modality_mode,
+        use_dcm=use_dcm,
+        use_cpe=use_cpe,
+        micro_backbone=micro_backbone,
+        dinov2_pretrained=False,
     ).to(DEVICE)
     model.load_state_dict(state_dict)
     model.eval()
 
-    # Keep F1 threshold selection strictly on val to prevent test leakage
     if val_best_threshold is None:
         val_dataset = MultiScaleTreeDataset(
             crowns_path=crowns_path,

@@ -9,8 +9,11 @@ import geopandas as gpd
 import numpy as np
 import rasterio
 import torch
+import torch.nn.functional as F
 import torchvision.transforms.functional as TF
 from rasterio.enums import Resampling
+from rasterio.features import geometry_mask
+from rasterio.transform import from_bounds as transform_from_bounds
 from rasterio.windows import from_bounds
 from torch.utils.data import Dataset
 
@@ -24,6 +27,63 @@ def _normalize_species_key(sp_val: Any) -> str:
 
 
 VALID_TARGET_MODES = ("allometry_zscore", "spectral_delta_ndmi")
+
+
+def rasterize_crown_mask_tokens(
+    geom: Any,
+    minx: float,
+    miny: float,
+    maxx: float,
+    maxy: float,
+    micro_size_px: int = 32,
+    patch_size: int = 4,
+    token_threshold: float = 0.15,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Rasterize a target tree crown polygon onto the micro_size_px x micro_size_px patch window
+    and average-pool to the (grid_size, grid_size) token grid with a center-token fallback
+    when small or point crowns cover 0 tokens.
+    """
+    grid_size = max(1, micro_size_px // patch_size)
+    if geom is None or geom.is_empty:
+        px_mask = np.ones((micro_size_px, micro_size_px), dtype=np.float32)
+        tok_mask = torch.ones((grid_size, grid_size), dtype=torch.bool)
+        return torch.from_numpy(px_mask), tok_mask
+
+    patch_transform = transform_from_bounds(minx, miny, maxx, maxy, micro_size_px, micro_size_px)
+    inside = ~geometry_mask(
+        [geom],
+        transform=patch_transform,
+        invert=False,
+        out_shape=(micro_size_px, micro_size_px),
+        all_touched=False,
+    )
+    if not np.any(inside):
+        inside = ~geometry_mask(
+            [geom],
+            transform=patch_transform,
+            invert=False,
+            out_shape=(micro_size_px, micro_size_px),
+            all_touched=True,
+        )
+
+    px_tensor = torch.from_numpy(inside.astype(np.float32))
+    pooled = (
+        F.avg_pool2d(px_tensor.unsqueeze(0).unsqueeze(0), kernel_size=patch_size, stride=patch_size)
+        .squeeze(0)
+        .squeeze(0)
+    )
+    tok_mask = pooled >= token_threshold
+
+    if not bool(tok_mask.any()):
+        c0 = max(0, grid_size // 2 - 1)
+        c1 = min(grid_size, grid_size // 2 + 1)
+        tok_mask[c0:c1, c0:c1] = True
+        px_c0 = c0 * patch_size
+        px_c1 = c1 * patch_size
+        px_tensor[px_c0:px_c1, px_c0:px_c1] = 1.0
+
+    return px_tensor, tok_mask
 
 
 class MultiScaleTreeDataset(Dataset):
@@ -40,6 +100,7 @@ class MultiScaleTreeDataset(Dataset):
         sentinel_path: Path,
         split: Optional[str] = None,
         micro_size_px: int = 32,
+        patch_size: int = 4,
         meso_window_m: float = 50.0,
         meso_size_px: int = 5,
         meso_in_chans: int = 6,
@@ -67,6 +128,7 @@ class MultiScaleTreeDataset(Dataset):
         )
 
         self.micro_size = micro_size_px
+        self.patch_size = patch_size
         self.meso_window_m = meso_window_m
         self.meso_size = meso_size_px
         self.meso_in_chans = meso_in_chans
@@ -310,22 +372,31 @@ class MultiScaleTreeDataset(Dataset):
             self.s2_src = rasterio.open(self.sentinel_path)
 
     def _apply_augmentations(
-        self, micro: torch.Tensor, meso: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        self,
+        micro: torch.Tensor,
+        meso: torch.Tensor,
+        crown_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         if random.random() > 0.5:
             micro = TF.hflip(micro)
             meso = TF.hflip(meso)
+            if crown_mask is not None:
+                crown_mask = torch.flip(crown_mask, dims=[-1])
 
         if random.random() > 0.5:
             micro = TF.vflip(micro)
             meso = TF.vflip(meso)
+            if crown_mask is not None:
+                crown_mask = torch.flip(crown_mask, dims=[-2])
 
         rot_steps = random.choice([0, 1, 2, 3])
         if rot_steps > 0:
             micro = torch.rot90(micro, k=rot_steps, dims=[-2, -1])
             meso = torch.rot90(meso, k=rot_steps, dims=[-2, -1])
+            if crown_mask is not None:
+                crown_mask = torch.rot90(crown_mask, k=rot_steps, dims=[-2, -1])
 
-        return micro, meso
+        return micro, meso, crown_mask
 
     def _normalize_meso_channels(self, s2: np.ndarray) -> np.ndarray:
         """
@@ -406,6 +477,16 @@ class MultiScaleTreeDataset(Dataset):
         chm_norm = chm / 50.0
         micro_tensor = torch.from_numpy(np.concatenate([rgb_norm, chm_norm], axis=0)).float()
 
+        _, crown_token_mask = rasterize_crown_mask_tokens(
+            geom=row.geometry,
+            minx=minx,
+            miny=miny,
+            maxx=maxx,
+            maxy=maxy,
+            micro_size_px=self.micro_size,
+            patch_size=self.patch_size,
+        )
+
         s_minx = x - (self.meso_window_m / 2.0)
         s_maxx = x + (self.meso_window_m / 2.0)
         s_miny = y - (self.meso_window_m / 2.0)
@@ -431,7 +512,9 @@ class MultiScaleTreeDataset(Dataset):
             meso_tensor = (meso_tensor - self._meso_mean) / self._meso_std
 
         if self.split == "train":
-            micro_tensor, meso_tensor = self._apply_augmentations(micro_tensor, meso_tensor)
+            micro_tensor, meso_tensor, crown_token_mask = self._apply_augmentations(
+                micro_tensor, meso_tensor, crown_token_mask
+            )
 
         sp_val = row.get(self.species_col, 0) if self.species_col else 0
         species_id = self._lookup_species_idx(sp_val)
@@ -444,6 +527,7 @@ class MultiScaleTreeDataset(Dataset):
         return {
             "micro": micro_tensor,
             "meso": meso_tensor,
+            "crown_mask": crown_token_mask.reshape(-1),
             "species_idx": torch.tensor(species_id, dtype=torch.long),
             "label": torch.tensor(label, dtype=torch.float),
             "zscore": torch.tensor(zscore, dtype=torch.float),
